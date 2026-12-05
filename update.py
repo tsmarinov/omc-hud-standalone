@@ -10,7 +10,7 @@ From it vendor/ gets:
   - package.json (the HUD shows its version from it) and LICENSE (MIT, kept with the copy)
 
 Usage: update.py [VERSION]     without VERSION the npm "latest" release is used
-Prints the status line before and after, and the commit message to use.
+Prints the status line before and after, and the commands to commit and tag the new version.
 """
 import base64, hashlib, io, json, os, re, shutil, sys, tarfile, tempfile, urllib.request
 
@@ -97,7 +97,9 @@ def main():
     print(f"vendor/ updated to {version}: {count} HUD files")
     print("before:", before)
     print("after: ", render_status_line(VENDOR))
-    print(f'commit message: "HUD from omc {version}"')
+    print("commit and tag:")
+    print(f'  git add -A vendor && git commit -m "HUD from omc {version}"')
+    print(f"  git tag v{version} && git push origin main v{version}")
 
 
 if __name__ == "__main__":

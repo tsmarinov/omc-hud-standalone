@@ -11,7 +11,7 @@ oh-my-claudecode). `update.py` downloads the tarball with Python only: no npm, n
 ## Use
 
     python3 update.py            # refresh vendor/ from the newest release (or: update.py 5.8.10);
-                                 # prints the status line before/after and the commit message
+                                 # prints the status line before/after and the commit + tag commands
     python3 install.py check     # run vendor/ in place and print the status line
     python3 install.py install   # copy to $CLAUDE_CONFIG_DIR/hud (default ~/.claude/hud), old copy -> .bak
 
@@ -23,6 +23,11 @@ oh-my-claudecode). `update.py` downloads the tarball with Python only: no npm, n
     }
 
 Requires `node` and `python3`.
+
+## Versions
+
+One commit per upstream release, titled "HUD from omc X.Y.Z" and tagged `vX.Y.Z` (the oh-my-claudecode
+version; this repo has no version of its own). To pin a version: `git checkout v5.8.10`, then `install.py install`.
 
 ## Layout
 
