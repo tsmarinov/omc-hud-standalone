@@ -67,14 +67,14 @@ export function resolveHudLabels(locale, labels) {
  * Used as fallback when no layout is configured.
  */
 export const DEFAULT_ELEMENT_ORDER = {
-    line1: ['hostname', 'cwd', 'gitRepo', 'gitBranch', 'gitStatus', 'apiKeySource', 'profile'],
+    line1: ['hostname', 'cwd', 'gitRepo', 'gitBranch', 'gitStatus', 'apiKeySource', 'account', 'profile'],
     main: [
-        'omcLabel', 'model', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
+        'omcLabel', 'model', 'effort', 'claudeLabel', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
         'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
         'skills', 'lastSkill', 'contextBar', 'agents', 'background',
         'callCounts', 'lastTool', 'sessionSummary',
     ],
-    detail: ['missionBoard', 'agents', 'contextWarning', 'payloadWarning', 'todos'],
+    detail: ['missionBoard', 'agents', 'contextWarning', 'payloadWarning', 'updateHint', 'todos'],
 };
 export const DEFAULT_HUD_USAGE_POLL_INTERVAL_MS = 90 * 1000;
 export const DEFAULT_HUD_CONFIG = {
@@ -91,6 +91,7 @@ export const DEFAULT_HUD_CONFIG = {
         gitInfoPosition: 'above', // Git info above main HUD line (backward compatible)
         model: true, // Show only when Claude Code statusline stdin provides a model
         modelFormat: 'versioned', // Preserve model version by default
+        effort: true, // Show effort level when Claude Code statusline stdin provides one
         omcLabel: true,
         updateNotification: true, // Preserve existing update prompt behavior by default
         rateLimits: true, // Show rate limits by default
@@ -109,6 +110,7 @@ export const DEFAULT_HUD_CONFIG = {
         thinking: true,
         thinkingFormat: 'text', // Text format for backward compatibility
         apiKeySource: false, // Disabled by default
+        account: false, // Opt-in to avoid exposing email on screen shares/streams
         hostname: false,
         profile: true, // Show profile name when CLAUDE_CONFIG_DIR is set
         missionBoard: false, // Opt-in mission board for whole-run progress tracking
@@ -151,6 +153,7 @@ export const PRESET_CONFIGS = {
         gitInfoPosition: 'above',
         model: true,
         modelFormat: 'versioned',
+        effort: true,
         omcLabel: true,
         updateNotification: true,
         rateLimits: true,
@@ -169,6 +172,7 @@ export const PRESET_CONFIGS = {
         thinking: false,
         thinkingFormat: 'text',
         apiKeySource: false,
+        account: false,
         hostname: false,
         profile: true,
         missionBoard: false,
@@ -194,6 +198,7 @@ export const PRESET_CONFIGS = {
         gitInfoPosition: 'above',
         model: true,
         modelFormat: 'versioned',
+        effort: true,
         omcLabel: true,
         updateNotification: true,
         rateLimits: true,
@@ -212,6 +217,7 @@ export const PRESET_CONFIGS = {
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: false,
+        account: false,
         hostname: false,
         profile: true,
         missionBoard: false,
@@ -237,6 +243,7 @@ export const PRESET_CONFIGS = {
         gitInfoPosition: 'above',
         model: true,
         modelFormat: 'versioned',
+        effort: true,
         omcLabel: true,
         updateNotification: true,
         rateLimits: true,
@@ -255,6 +262,7 @@ export const PRESET_CONFIGS = {
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: true,
+        account: false,
         hostname: false,
         profile: true,
         missionBoard: false,
@@ -280,6 +288,7 @@ export const PRESET_CONFIGS = {
         gitInfoPosition: 'above',
         model: true,
         modelFormat: 'versioned',
+        effort: true,
         omcLabel: true,
         updateNotification: true,
         rateLimits: false,
@@ -298,6 +307,7 @@ export const PRESET_CONFIGS = {
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: false,
+        account: false,
         hostname: false,
         profile: true,
         missionBoard: false,
@@ -323,6 +333,7 @@ export const PRESET_CONFIGS = {
         gitInfoPosition: 'above',
         model: true,
         modelFormat: 'versioned',
+        effort: true,
         omcLabel: true,
         updateNotification: true,
         rateLimits: true,
@@ -341,6 +352,7 @@ export const PRESET_CONFIGS = {
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: true,
+        account: false,
         hostname: false,
         profile: true,
         missionBoard: false,

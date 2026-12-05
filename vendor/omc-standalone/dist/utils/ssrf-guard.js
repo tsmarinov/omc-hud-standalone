@@ -19,13 +19,22 @@ const BLOCKED_HOST_PATTERNS = [
     /^169\.254\.[0-9]+\.[0-9]+$/, // Link-local
     /^(0|22[4-9]|23[0-9])\.[0-9]+\.[0-9]+\.[0-9]+$/, // Multicast, reserved
     /^\[?::1\]?$/, // IPv6 loopback
-    /^\[?fc00:/i, // IPv6 unique local
-    /^\[?fe80:/i, // IPv6 link-local
+    /^\[?f[cd][0-9a-f]{2}:/i, // IPv6 unique local FC00::/7 (RFC 4193)
+    /^\[?fe[89ab][0-9a-f]:/i, // IPv6 link-local FE80::/10 (RFC 4291)
+    /^\[?::\]?$/, // IPv6 unspecified
+    /^\[?ff[0-9a-f]{2}:/i, // IPv6 multicast FF00::/8
     /^\[?::ffff:/i, // IPv6-mapped IPv4 (all private ranges accessible via this prefix)
     /^\[?0{0,4}:{0,2}ffff:/i, // IPv6-mapped IPv4 expanded forms
 ];
 // Blocked URL schemes
 const ALLOWED_SCHEMES = ['https:', 'http:'];
+// Paths that could access cloud metadata
+const DANGEROUS_PATHS = [
+    '/metadata',
+    '/meta-data',
+    '/latest/meta-data',
+    '/computeMetadata',
+];
 /**
  * Validate a URL to prevent SSRF attacks
  * @param urlString The URL to validate
@@ -82,14 +91,8 @@ export function validateUrlForSSRF(urlString) {
         return { allowed: false, reason: 'URLs with embedded credentials are not allowed' };
     }
     // Block specific dangerous paths that could access cloud metadata
-    const dangerousPaths = [
-        '/metadata',
-        '/meta-data',
-        '/latest/meta-data',
-        '/computeMetadata',
-    ];
     const pathLower = parsed.pathname.toLowerCase();
-    for (const dangerous of dangerousPaths) {
+    for (const dangerous of DANGEROUS_PATHS) {
         if (pathLower.startsWith(dangerous)) {
             return {
                 allowed: false,
@@ -100,10 +103,43 @@ export function validateUrlForSSRF(urlString) {
     return { allowed: true };
 }
 /**
- * Validate ANTHROPIC_BASE_URL for safe usage
- * This is a convenience function that also enforces HTTPS preference
+ * True when the URL is exactly http://127.0.0.1:<port> or http://localhost:<port> with the
+ * given port, no credentials and no cloud metadata path. Nothing else qualifies.
  */
-export function validateAnthropicBaseUrl(urlString) {
+function isAllowedLoopbackProxyUrl(urlString, port) {
+    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+        return false;
+    }
+    let parsed;
+    try {
+        parsed = new URL(urlString);
+    }
+    catch {
+        return false;
+    }
+    if (parsed.protocol !== 'http:')
+        return false;
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname !== '127.0.0.1' && hostname !== 'localhost')
+        return false;
+    if (parsed.port !== String(port))
+        return false;
+    if (parsed.username || parsed.password)
+        return false;
+    const pathLower = parsed.pathname.toLowerCase();
+    return !DANGEROUS_PATHS.some((dangerous) => pathLower.startsWith(dangerous));
+}
+/**
+ * Validate ANTHROPIC_BASE_URL for safe usage
+ * This is a convenience function that also enforces HTTPS preference.
+ *
+ * With `options.allowLoopbackPort` a plain-HTTP loopback address on exactly that port is
+ * accepted (and not warned about); every other input is validated as without the option.
+ */
+export function validateAnthropicBaseUrl(urlString, options) {
+    if (isAllowedLoopbackProxyUrl(urlString, options?.allowLoopbackPort)) {
+        return { allowed: true };
+    }
     const result = validateUrlForSSRF(urlString);
     if (!result.allowed) {
         return result;

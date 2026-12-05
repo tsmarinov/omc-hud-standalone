@@ -5,10 +5,11 @@
  * Statusline command that visualizes oh-my-claudecode state.
  * Receives stdin JSON from Claude Code and outputs formatted statusline.
  */
-import { readStdin, writeStdinCache, readStdinCache, getContextPercent, getModelId, getModelName, getRateLimitsFromStdin, stabilizeContextPercent, } from "./stdin.js";
+import { hardenWindowsExeSearch } from "../utils/windows-search.js";
+import { readStdin, writeStdinCache, readStdinCache, getContextPercent, getModelId, getEffortLevel, getModelName, getRateLimitsFromStdin, stabilizeContextPercent, } from "./stdin.js";
 import { parseTranscript } from "./transcript.js";
 import { readHudState, readHudConfig, getRunningTasks, writeHudState, initializeHUDState, } from "./state.js";
-import { readRalphStateForHud, readUltraworkStateForHud, readPrdStateForHud, readAutopilotStateForHud, } from "./omc-state.js";
+import { readRalphStateForHud, readPrdStateForHud, readAutopilotStateForHud, } from "./omc-state.js";
 import { getUsage, getSubscriptionInfo } from "./usage-api.js";
 import { executeCustomProvider } from "./custom-rate-provider.js";
 import { render } from "./render.js";
@@ -18,7 +19,9 @@ import { sanitizeOutput } from "./sanitize.js";
 import { estimatePayloadFromTranscriptPath } from "./payload-estimate.js";
 import { getRuntimePackageVersion } from "../lib/version.js";
 import { compareVersions } from "../features/auto-update.js";
-import { resolveToWorktreeRoot, resolveTranscriptPath, } from "../lib/worktree-paths.js";
+import { resolveOmcUpdateState } from "./elements/update-hint.js";
+import { OMC_HUD_UNBUILT_VERSION_ENV } from "../lib/env-vars.js";
+import { resolveSessionStatePaths, resolveToWorktreeRoot, resolveTranscriptPath, withWorktreePathRenderScope, } from "../lib/worktree-paths.js";
 import { writeFileSync, mkdirSync, existsSync, readFileSync } from "fs";
 import { access, readFile } from "fs/promises";
 import { join, basename, dirname } from "path";
@@ -26,6 +29,7 @@ import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 import { getClaudeConfigDir, getUpdateCheckCachePath } from "../utils/config-dir.js";
+hardenWindowsExeSearch();
 /**
  * Extract session ID (UUID) from a transcript path.
  */
@@ -35,16 +39,48 @@ function extractSessionIdFromPath(transcriptPath) {
     const match = transcriptPath.match(/([0-9a-f-]{36})(?:\.jsonl)?$/i);
     return match ? match[1] : null;
 }
+/**
+ * Checkpoint of the transcript call counts, session scoped when the session is
+ * known. Without a usable path the counts are rebuilt on every render.
+ */
+function getCallCountStatePath(cwd, sessionId) {
+    try {
+        return resolveSessionStatePaths("hud-call-counts", sessionId ?? undefined, cwd, { fileName: "hud-call-counts.json" }).effectiveWrite;
+    }
+    catch {
+        return undefined;
+    }
+}
+// The two sources round reset times differently (e.g. 17:59:59.924Z vs 18:00:00Z).
+const SAME_WINDOW_TOLERANCE_MS = 60 * 1000;
+/**
+ * Stdin rate limits only move when this session makes a request, so usage from
+ * other sessions or background agents leaves them stale. Usage within a window
+ * never decreases, so when both sources describe the same window the higher
+ * percentage is the fresher one.
+ */
+function pickFresherPercent(stdinPercent, stdinResetsAt, apiPercent, apiResetsAt) {
+    if (stdinPercent == null || apiPercent == null || !stdinResetsAt || !apiResetsAt) {
+        return stdinPercent;
+    }
+    const isSameWindow = Math.abs(stdinResetsAt.getTime() - apiResetsAt.getTime()) <= SAME_WINDOW_TOLERANCE_MS;
+    return isSameWindow ? Math.max(stdinPercent, apiPercent) : stdinPercent;
+}
 function mergeStdinRateLimits(stdinRateLimits, usageResult) {
     if (!stdinRateLimits) {
         return usageResult;
     }
+    const apiRateLimits = usageResult?.rateLimits ?? {};
+    const merged = { ...apiRateLimits, ...stdinRateLimits };
+    if (stdinRateLimits.fiveHourPercent != null) {
+        merged.fiveHourPercent = pickFresherPercent(stdinRateLimits.fiveHourPercent, stdinRateLimits.fiveHourResetsAt, apiRateLimits.fiveHourPercent, apiRateLimits.fiveHourResetsAt);
+    }
+    if (stdinRateLimits.weeklyPercent != null) {
+        merged.weeklyPercent = pickFresherPercent(stdinRateLimits.weeklyPercent, stdinRateLimits.weeklyResetsAt, apiRateLimits.weeklyPercent, apiRateLimits.weeklyResetsAt);
+    }
     return {
         ...(usageResult ?? {}),
-        rateLimits: {
-            ...(usageResult?.rateLimits ?? {}),
-            ...stdinRateLimits,
-        },
+        rateLimits: merged,
     };
 }
 /**
@@ -187,7 +223,7 @@ function showDiagnostic() {
  * Main HUD entry point
  * @param watchMode - true when called from the --watch polling loop (stdin is TTY)
  */
-async function main(watchMode = false, skipInit = false) {
+async function mainImpl(watchMode = false, skipInit = false) {
     try {
         // Read stdin from Claude Code
         const previousStdinCache = readStdinCache();
@@ -230,11 +266,12 @@ async function main(watchMode = false, skipInit = false) {
         }
         // Resolve worktree-mismatched transcript paths (issue #1094)
         const resolvedTranscriptPath = resolveTranscriptPath(stdin.transcript_path, cwd);
+        const currentSessionId = extractSessionIdFromPath(resolvedTranscriptPath ?? stdin.transcript_path ?? "");
         // Parse transcript for agents and todos
         const transcriptData = await parseTranscript(resolvedTranscriptPath, {
             staleTaskThresholdMinutes: config.staleTaskThresholdMinutes,
+            callCountStatePath: getCallCountStatePath(cwd, currentSessionId),
         });
-        const currentSessionId = extractSessionIdFromPath(resolvedTranscriptPath ?? stdin.transcript_path ?? "");
         // Initialize HUD state (cleanup stale/orphaned tasks)
         // Must happen after cwd resolution so cleanup targets the correct project directory
         if (!skipInit) {
@@ -242,7 +279,6 @@ async function main(watchMode = false, skipInit = false) {
         }
         // Read OMC state files
         const ralph = readRalphStateForHud(cwd, currentSessionId ?? undefined);
-        const ultrawork = readUltraworkStateForHud(cwd, currentSessionId ?? undefined);
         const prd = readPrdStateForHud(cwd);
         const autopilot = readAutopilotStateForHud(cwd, currentSessionId ?? undefined);
         // Read HUD state for background tasks
@@ -278,7 +314,9 @@ async function main(watchMode = false, skipInit = false) {
         // Stdin owns fresher five-hour/seven-day values, while getUsage() may provide
         // Sonnet/Opus weekly, monthly, extra, stale, and error metadata.
         const stdinRateLimits = getRateLimitsFromStdin(stdin);
-        const usageResult = config.elements.rateLimits === false ? null : await getUsage();
+        const usageResult = config.elements.rateLimits === false
+            ? null
+            : await getUsage({ clientVersion: stdin.version });
         const rateLimitsResult = config.elements.rateLimits === false
             ? null
             : mergeStdinRateLimits(stdinRateLimits, usageResult);
@@ -289,6 +327,10 @@ async function main(watchMode = false, skipInit = false) {
         // Read OMC version and update check cache
         let omcVersion = null;
         let updateAvailable = null;
+        let omcUnbuiltVersion = null;
+        let omcUpdateSource = null;
+        const claudeCodeVersion = stdin.version ?? null;
+        let claudeCodeUpdateAvailable = null;
         try {
             omcVersion = getRuntimePackageVersion();
             if (omcVersion === "unknown")
@@ -300,16 +342,23 @@ async function main(watchMode = false, skipInit = false) {
                 console.error("[HUD] Version detection error:", error instanceof Error ? error.message : error);
             }
         }
+        let cachedLatestVersion = null;
         // Async file read to avoid blocking event loop (Issue #1273)
         try {
             const updateCacheFile = getUpdateCheckCachePath();
             await access(updateCacheFile);
             const content = await readFile(updateCacheFile, "utf-8");
             const cached = JSON.parse(content);
-            if (cached?.latestVersion &&
-                omcVersion &&
-                compareVersions(omcVersion, cached.latestVersion) < 0) {
-                updateAvailable = cached.latestVersion;
+            cachedLatestVersion = cached?.latestVersion;
+            if (cached?.source === "npm" || cached?.source === "marketplace") {
+                omcUpdateSource = cached.source;
+            }
+            // claudeCodeLatestVersion is absent on caches written before the
+            // Claude Code check existed; treat that as "no update known".
+            if (cached?.claudeCodeLatestVersion &&
+                claudeCodeVersion &&
+                compareVersions(claudeCodeVersion, cached.claudeCodeLatestVersion) < 0) {
+                claudeCodeUpdateAvailable = cached.claudeCodeLatestVersion;
             }
         }
         catch (error) {
@@ -318,6 +367,9 @@ async function main(watchMode = false, skipInit = false) {
                 console.error("[HUD] Update cache read error:", error instanceof Error ? error.message : error);
             }
         }
+        // After the read, so an unbuilt version is still reported when the cache is unreadable.
+        ({ updateAvailable, unbuiltVersion: omcUnbuiltVersion } =
+            resolveOmcUpdateState(omcVersion, cachedLatestVersion, process.env[OMC_HUD_UNBUILT_VERSION_ENV]));
         // Session summary: read cached state and trigger background regeneration if needed
         let sessionSummary = null;
         const sessionSummaryEnabled = config.elements.sessionSummary ?? false;
@@ -335,7 +387,7 @@ async function main(watchMode = false, skipInit = false) {
         }
         const missionBoardEnabled = config.missionBoard?.enabled ?? config.elements.missionBoard ?? false;
         const missionBoard = missionBoardEnabled
-            ? await refreshMissionBoardState(cwd, config.missionBoard)
+            ? await refreshMissionBoardState(cwd, config.missionBoard, currentSessionId ?? undefined)
             : null;
         const contextPercent = getContextPercent(stdin);
         const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
@@ -355,8 +407,9 @@ async function main(watchMode = false, skipInit = false) {
             contextDisplayScope: currentSessionId ?? cwd,
             modelName: getModelName(stdin),
             modelId: getModelId(stdin),
+            effortLevel: getEffortLevel(stdin),
             ralph,
-            ultrawork,
+            ultrawork: null,
             prd,
             autopilot,
             activeAgents: transcriptData.agents.filter((a) => a.status === "running"),
@@ -374,6 +427,10 @@ async function main(watchMode = false, skipInit = false) {
             sessionTotalTokens: transcriptData.sessionTotalTokens ?? null,
             omcVersion,
             updateAvailable,
+            omcUnbuiltVersion,
+            omcUpdateSource,
+            claudeCodeVersion,
+            claudeCodeUpdateAvailable,
             toolCallCount: transcriptData.toolCallCount,
             agentCallCount: transcriptData.agentCallCount,
             skillCallCount: transcriptData.skillCallCount,
@@ -463,6 +520,9 @@ async function main(watchMode = false, skipInit = false) {
     }
 }
 // Export for programmatic use (e.g., omc hud --watch loop)
+function main(watchMode = false, skipInit = false) {
+    return withWorktreePathRenderScope(() => mainImpl(watchMode, skipInit));
+}
 export { main };
 // Auto-run (unconditional so dynamic import() via omc-hud.mjs wrapper works correctly)
 main();

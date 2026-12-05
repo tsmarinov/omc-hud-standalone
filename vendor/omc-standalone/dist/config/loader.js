@@ -8,7 +8,7 @@
  */
 import { readFileSync, existsSync } from "fs";
 import { join, dirname } from "path";
-import { CANONICAL_TEAM_ROLES, CURSOR_EXECUTOR_TEAM_ROLES, KNOWN_AGENT_NAMES, } from "../shared/types.js";
+import { CANONICAL_TEAM_ROLES, KNOWN_AGENT_NAMES, } from "../shared/types.js";
 import { getConfigDir } from "../utils/paths.js";
 import { parseJsonc } from "../utils/jsonc.js";
 import { getDefaultTierModels, BUILTIN_EXTERNAL_MODEL_DEFAULTS, shouldAutoForceInherit, } from "./models.js";
@@ -71,7 +71,6 @@ export function buildDefaultConfig() {
             maxBackgroundTasks: 5,
         },
         magicKeywords: {
-            ultrawork: ["ultrawork", "ulw", "uw"],
             search: ["search", "find", "locate"],
             analyze: ["analyze", "investigate", "examine"],
             ultrathink: ["ultrathink", "think", "reason", "ponder"],
@@ -181,7 +180,7 @@ export function buildDefaultConfig() {
                 context: ["CONTEXT"],
             },
             blockingTools: ["Edit", "MultiEdit", "Write", "Agent", "Task"],
-            executionKeywords: ["ralph", "ultrawork", "autopilot"],
+            executionKeywords: ["ralph", "autopilot"],
         },
     };
 }
@@ -239,6 +238,14 @@ export function deepMerge(target, source) {
     }
     return result;
 }
+const MIN_BACKGROUND_TASKS = 1;
+const MAX_BACKGROUND_TASKS = 50;
+function parseBackgroundTaskLimit(value) {
+    if (typeof value !== "string" || !/^[1-9]\d*$/.test(value))
+        return null;
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed <= MAX_BACKGROUND_TASKS ? parsed : null;
+}
 /**
  * Load configuration from environment variables
  */
@@ -264,14 +271,12 @@ export function loadEnvConfig() {
             lspTools: process.env.OMC_LSP_TOOLS === "true",
         };
     }
-    if (process.env.OMC_MAX_BACKGROUND_TASKS) {
-        const maxTasks = parseInt(process.env.OMC_MAX_BACKGROUND_TASKS, 10);
-        if (!isNaN(maxTasks)) {
-            config.permissions = {
-                ...config.permissions,
-                maxBackgroundTasks: maxTasks,
-            };
-        }
+    const maxBackgroundTasks = parseBackgroundTaskLimit(process.env.OMC_MAX_BACKGROUND_TASKS);
+    if (maxBackgroundTasks !== null) {
+        config.permissions = {
+            ...config.permissions,
+            maxBackgroundTasks,
+        };
     }
     // Routing configuration from environment
     if (process.env.OMC_ROUTING_ENABLED !== undefined) {
@@ -295,8 +300,8 @@ export function loadEnvConfig() {
             };
         }
     }
-    // Model alias overrides from environment (issue #1211)
-    const aliasKeys = ["HAIKU", "SONNET", "OPUS"];
+    // Model alias overrides from environment (issue #1211, issue #3726)
+    const aliasKeys = ["HAIKU", "SONNET", "OPUS", "FABLE"];
     const modelAliases = {};
     for (const key of aliasKeys) {
         const envVal = process.env[`OMC_MODEL_ALIAS_${key}`];
@@ -348,6 +353,14 @@ export function loadEnvConfig() {
     else if (process.env.OMC_GROK_DEFAULT_MODEL) {
         // Legacy fallback
         externalModelsDefaults.grokModel = process.env.OMC_GROK_DEFAULT_MODEL;
+    }
+    if (process.env.OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL) {
+        externalModelsDefaults.cursorModel =
+            process.env.OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL;
+    }
+    else if (process.env.OMC_CURSOR_DEFAULT_MODEL) {
+        // Legacy fallback
+        externalModelsDefaults.cursorModel = process.env.OMC_CURSOR_DEFAULT_MODEL;
     }
     if (process.env.OMC_EXTERNAL_MODELS_DEFAULT_ANTIGRAVITY_MODEL) {
         externalModelsDefaults.antigravityModel =
@@ -434,11 +447,16 @@ function warnOnDeprecatedDelegationRouting(config) {
  * Throws a descriptive error naming offending key + allowed values.
  */
 const CANONICAL_TEAM_ROLE_SET = new Set(CANONICAL_TEAM_ROLES);
-const CURSOR_EXECUTOR_TEAM_ROLE_SET = new Set(CURSOR_EXECUTOR_TEAM_ROLES);
 const KNOWN_AGENT_NAME_SET = new Set(KNOWN_AGENT_NAMES);
 // /team CLI workers — codex/gemini/grok/cursor here are CLI integrations, NOT the deprecated MCP delegationRouting providers.
 const TEAM_ROLE_PROVIDERS = new Set(["claude", "codex", "gemini", "grok", "cursor", "antigravity"]);
 const TEAM_ROLE_TIERS = new Set(["HIGH", "MEDIUM", "LOW"]);
+// Only providers whose CLI has a verified effort flag (see model-contract.ts buildLaunchArgs).
+const REASONING_EFFORT_BY_PROVIDER = {
+    claude: new Set(["low", "medium", "high", "xhigh", "max"]),
+    codex: new Set(["low", "medium", "high", "xhigh", "max", "ultra"]),
+    antigravity: new Set(["low", "medium", "high", "max"]),
+};
 export function validateTeamConfig(config) {
     const team = config.team;
     if (!team || typeof team !== "object")
@@ -455,6 +473,12 @@ export function validateTeamConfig(config) {
             const allowed = new Set(["disabled", "off", "detached", "branch", "named"]);
             if (typeof ops.worktreeMode !== "string" || !allowed.has(ops.worktreeMode)) {
                 throw new Error(`[OMC] team.ops.worktreeMode: invalid value "${String(ops.worktreeMode)}". Allowed: ${[...allowed].join(", ")}`);
+            }
+        }
+        if (ops.multiplexer !== undefined) {
+            const allowed = new Set(["tmux", "herdr"]);
+            if (typeof ops.multiplexer !== "string" || !allowed.has(ops.multiplexer)) {
+                throw new Error(`[OMC] team.ops.multiplexer: invalid value "${String(ops.multiplexer)}". Allowed: tmux, herdr`);
             }
         }
     }
@@ -482,12 +506,10 @@ export function validateTeamConfig(config) {
             }
             continue;
         }
+        const provider = (spec.provider ?? "claude");
         if (spec.provider !== undefined) {
             if (typeof spec.provider !== "string" || !TEAM_ROLE_PROVIDERS.has(spec.provider)) {
                 throw new Error(`[OMC] team.roleRouting.${rawRoleKey}.provider: invalid value "${String(spec.provider)}". Allowed: ${[...TEAM_ROLE_PROVIDERS].join(", ")}`);
-            }
-            if (spec.provider === "cursor" && !CURSOR_EXECUTOR_TEAM_ROLE_SET.has(normalized)) {
-                throw new Error(`[OMC] team.roleRouting.${rawRoleKey}.provider: cursor is only supported for executor-style roles (${[...CURSOR_EXECUTOR_TEAM_ROLE_SET].join(", ")})`);
             }
         }
         if (spec.model !== undefined && !isValidModelValue(spec.model)) {
@@ -496,6 +518,16 @@ export function validateTeamConfig(config) {
         if (spec.agent !== undefined) {
             if (typeof spec.agent !== "string" || !KNOWN_AGENT_NAME_SET.has(spec.agent)) {
                 throw new Error(`[OMC] team.roleRouting.${rawRoleKey}.agent: unknown agent "${String(spec.agent)}". Allowed: ${[...KNOWN_AGENT_NAME_SET].join(", ")}`);
+            }
+        }
+        if (spec.reasoningEffort !== undefined) {
+            if (typeof spec.reasoningEffort !== "string") {
+                throw new Error(`[OMC] team.roleRouting.${rawRoleKey}.reasoningEffort: must be a string, got ${typeof spec.reasoningEffort}`);
+            }
+            const allowedForProvider = REASONING_EFFORT_BY_PROVIDER[provider];
+            if (!allowedForProvider || !allowedForProvider.has(spec.reasoningEffort)) {
+                const allowed = allowedForProvider ? [...allowedForProvider].join("|") : "(not supported for this provider)";
+                throw new Error(`[OMC] team.roleRouting.${rawRoleKey}.reasoningEffort: invalid value "${spec.reasoningEffort}" for provider "${provider}". Allowed: ${allowed}`);
             }
         }
     }
@@ -519,7 +551,6 @@ const AUTOPILOT_WORKFLOW_RESERVED_NAMES = new Set([
     "qa",
     "autoresearch",
     "ultraqa",
-    "merge-readiness",
     "self-improve",
     "ultrawork",
     "ultrapilot",
@@ -818,6 +849,24 @@ export function loadContextFromFiles(files) {
  * Generate JSON Schema for configuration (for editor autocomplete)
  */
 export function generateConfigSchema() {
+    const qualityGateListSchema = {
+        type: "array",
+        items: {
+            anyOf: [
+                { type: "string" },
+                {
+                    type: "object",
+                    additionalProperties: false,
+                    required: ["skill"],
+                    properties: {
+                        skill: { type: "string", minLength: 1 },
+                        mode: { type: "string", enum: ["blocking", "advisory"], default: "advisory" },
+                        model: { type: "string", minLength: 1 },
+                    },
+                },
+            ],
+        },
+    };
     return {
         $schema: "http://json-schema.org/draft-07/schema#",
         title: "Oh-My-ClaudeCode Configuration",
@@ -925,6 +974,17 @@ export function generateConfigSchema() {
                     autoContextInjection: { type: "boolean", default: true },
                 },
             },
+            qualityGates: {
+                type: "object",
+                description: "Additional skill reviews for OMC workflow stages; omitted mode defaults to advisory",
+                propertyNames: { enum: ["deep-interview", "ralplan", "omc-review"] },
+                additionalProperties: false,
+                properties: {
+                    "deep-interview": qualityGateListSchema,
+                    ralplan: qualityGateListSchema,
+                    "omc-review": qualityGateListSchema,
+                },
+            },
             mcpServers: {
                 type: "object",
                 description: "MCP server configurations",
@@ -968,8 +1028,8 @@ export function generateConfigSchema() {
                     maxBackgroundTasks: {
                         type: "integer",
                         default: 5,
-                        minimum: 1,
-                        maximum: 50,
+                        minimum: MIN_BACKGROUND_TASKS,
+                        maximum: MAX_BACKGROUND_TASKS,
                     },
                 },
             },
@@ -977,7 +1037,6 @@ export function generateConfigSchema() {
                 type: "object",
                 description: "Magic keyword triggers",
                 properties: {
-                    ultrawork: { type: "array", items: { type: "string" } },
                     search: { type: "array", items: { type: "string" } },
                     analyze: { type: "array", items: { type: "string" } },
                     ultrathink: { type: "array", items: { type: "string" } },
@@ -1047,6 +1106,10 @@ export function generateConfigSchema() {
                                 type: "string",
                                 default: BUILTIN_EXTERNAL_MODEL_DEFAULTS.antigravityModel,
                                 description: "Default Antigravity model",
+                            },
+                            cursorModel: {
+                                type: "string",
+                                description: "Default Cursor model (ids from `cursor-agent --list-models`)",
                             },
                         },
                     },
@@ -1172,7 +1235,7 @@ export function generateConfigSchema() {
                             not: {
                                 enum: [
                                     "autopilot", "ralplan", "execution", "ralph", "qa", "autoresearch", "ultraqa",
-                                    "merge-readiness", "self-improve", "ultrawork", "ultrapilot", "swarm", "pipeline",
+                                    "self-improve", "ultrawork", "ultrapilot", "swarm", "pipeline",
                                     "plan", "team", "cancel", "deep-interview", "deepsearch", "ultrathink", "tdd",
                                     "code-review", "security-review", "analyze", "search",
                                 ],
@@ -1227,6 +1290,17 @@ export function generateConfigSchema() {
                             monitorIntervalMs: { type: "integer", minimum: 1 },
                             shutdownTimeoutMs: { type: "integer", minimum: 1 },
                             costMode: { type: "string", enum: ["normal", "downgrade"] },
+                            worktreeMode: {
+                                type: "string",
+                                enum: ["disabled", "off", "detached", "branch", "named"],
+                                default: "disabled",
+                            },
+                            multiplexer: {
+                                type: "string",
+                                enum: ["tmux", "herdr"],
+                                default: "tmux",
+                                description: "Multiplexer backend for team worker panes",
+                            },
                         },
                     },
                     roleRouting: {

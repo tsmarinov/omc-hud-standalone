@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
-import { dirname, join } from 'path';
+import { dirname, join, resolve } from 'path';
+import { isDeepStrictEqual } from 'util';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { getGlobalOmcConfigPath, getGlobalOmcConfigCandidates, getGlobalOmcStatePath, getGlobalOmcStateCandidates, } from '../utils/paths.js';
 const MANAGED_START = '# BEGIN OMC MANAGED MCP REGISTRY';
@@ -22,11 +23,37 @@ function getUnifiedMcpRegistryPathCandidates() {
 function getUnifiedMcpRegistryStatePathCandidates() {
     return getGlobalOmcStateCandidates('mcp-registry-state.json');
 }
-export function getClaudeMcpConfigPath() {
+/**
+ * Whether a resolved config dir is the default ~/.claude. Claude Code treats any
+ * explicit CLAUDE_CONFIG_DIR as a custom profile, even one naming ~/.claude, so
+ * `omc launch` unsets CLAUDE_CONFIG_DIR for this dir.
+ */
+export function isDefaultClaudeConfigDirPath(configDir) {
+    return configDir === join(homedir(), '.claude');
+}
+/**
+ * The .claude.json that holds Claude Code's user-scoped MCP servers for a config
+ * dir. Claude Code reads join(CLAUDE_CONFIG_DIR || homedir(), '.claude.json'), so
+ * a profile keeps its own file. The default ~/.claude keeps ~/.claude.json even
+ * when CLAUDE_CONFIG_DIR names it, because `omc launch` unsets the variable for
+ * that dir and its sessions read ~/.claude.json.
+ */
+export function getClaudeJsonPathForConfigDir(configDir) {
+    return isDefaultClaudeConfigDirPath(configDir)
+        ? join(homedir(), '.claude.json')
+        : join(configDir, '.claude.json');
+}
+/**
+ * The Claude MCP config for a config dir: CLAUDE_MCP_CONFIG_PATH when it is set,
+ * otherwise the .claude.json Claude Code reads for that dir. `omc setup` syncs
+ * the registry into it, `omc doctor conflicts` checks it, and `omc launch` seeds
+ * its runtime mcpServers from it.
+ */
+export function getClaudeMcpConfigPath(configDir = getClaudeConfigDir()) {
     if (process.env.CLAUDE_MCP_CONFIG_PATH?.trim()) {
         return process.env.CLAUDE_MCP_CONFIG_PATH.trim();
     }
-    return join(dirname(getClaudeConfigDir()), '.claude.json');
+    return getClaudeJsonPathForConfigDir(configDir);
 }
 export function getCodexConfigPath() {
     const codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
@@ -157,27 +184,75 @@ function ensureParentDir(path) {
         mkdirSync(parent, { recursive: true });
     }
 }
-function readManagedServerNames() {
+function parseServerNames(value) {
+    return Array.isArray(value)
+        ? value.filter((item) => typeof item === 'string').sort((a, b) => a.localeCompare(b))
+        : [];
+}
+/** The file an older OMC synced into: CLAUDE_MCP_CONFIG_PATH, or else the .claude.json next to the config dir. */
+function getOlderSyncClaudeConfigPath() {
+    return process.env.CLAUDE_MCP_CONFIG_PATH?.trim() || join(dirname(getClaudeConfigDir()), '.claude.json');
+}
+/**
+ * Reads the managed-server state for a sync of claudeConfigPath, the Claude MCP
+ * config whose current servers are claudeConfigServerNames.
+ */
+function readManagedServerState(claudeConfigPath, claudeConfigServerNames) {
     for (const statePath of getUnifiedMcpRegistryStatePathCandidates()) {
         if (!existsSync(statePath)) {
             continue;
         }
         try {
             const state = JSON.parse(readFileSync(statePath, 'utf-8'));
-            return Array.isArray(state.managedServers)
-                ? state.managedServers.filter((item) => typeof item === 'string').sort((a, b) => a.localeCompare(b))
-                : [];
+            const serverNames = parseServerNames(state.managedServers);
+            const byClaudeConfig = state.managedServersByClaudeConfig;
+            if (!byClaudeConfig || typeof byClaudeConfig !== 'object' || Array.isArray(byClaudeConfig)) {
+                // A state from an older OMC lists the names without the file. Record them for
+                // the file that OMC synced into, so that a later sync of that file still
+                // removes the ones that left the registry. When that is not the file this
+                // sync writes, leave out the names this file already has: an OMC that
+                // already synced a profile into its own .claude.json wrote the same format,
+                // so such a name may have been synced here, and in the older file it could
+                // name a server the user added there.
+                const olderSyncClaudeConfigPath = resolve(getOlderSyncClaudeConfigPath());
+                const olderSyncServerNames = olderSyncClaudeConfigPath === resolve(claudeConfigPath)
+                    ? serverNames
+                    : serverNames.filter(name => !claudeConfigServerNames.includes(name));
+                const serverNamesByClaudeConfig = new Map();
+                if (olderSyncServerNames.length > 0) {
+                    serverNamesByClaudeConfig.set(olderSyncClaudeConfigPath, olderSyncServerNames);
+                }
+                return { serverNames, serverNamesByClaudeConfig };
+            }
+            return {
+                serverNames,
+                serverNamesByClaudeConfig: new Map(Object.entries(byClaudeConfig).map(([configPath, names]) => [configPath, parseServerNames(names)])),
+            };
         }
         catch {
-            return [];
+            return { serverNames: [], serverNamesByClaudeConfig: new Map() };
         }
     }
-    return [];
+    return { serverNames: [], serverNamesByClaudeConfig: new Map() };
 }
-function writeManagedServerNames(serverNames) {
+function writeManagedServerState(state, claudeConfigPath, serverNames) {
+    const sortedNames = [...serverNames].sort((a, b) => a.localeCompare(b));
+    const byClaudeConfig = new Map(state.serverNamesByClaudeConfig);
+    byClaudeConfig.set(resolve(claudeConfigPath), sortedNames);
     const statePath = getUnifiedMcpRegistryStatePath();
     ensureParentDir(statePath);
-    writeFileSync(statePath, JSON.stringify({ managedServers: [...serverNames].sort((a, b) => a.localeCompare(b)) }, null, 2));
+    writeFileSync(statePath, JSON.stringify({
+        managedServers: sortedNames,
+        managedServersByClaudeConfig: Object.fromEntries([...byClaudeConfig].filter(([, names]) => names.length > 0)),
+    }, null, 2));
+}
+/**
+ * The names an earlier sync wrote into claudeConfigPath, which this sync removes
+ * once they leave the registry. Names synced into another file do not count, so
+ * a server with the same name that OMC did not write into this file stays.
+ */
+function getManagedServerNamesForClaudeConfig(state, claudeConfigPath) {
+    return state.serverNamesByClaudeConfig.get(resolve(claudeConfigPath)) ?? [];
 }
 function bootstrapRegistryFromClaude(settings, registryPath) {
     const registry = extractClaudeMcpRegistry(settings);
@@ -208,6 +283,38 @@ function loadOrBootstrapRegistry(settings) {
 }
 function entriesEqual(left, right) {
     return JSON.stringify(left) === JSON.stringify(right);
+}
+function codexEntriesEqual(codexEntry, registryEntry, typeFieldPresent) {
+    if (typeFieldPresent && codexEntry.type === undefined) {
+        return false;
+    }
+    const comparableCodexEntry = { ...codexEntry };
+    const comparableRegistryEntry = { ...registryEntry };
+    if (typeFieldPresent) {
+        comparableCodexEntry.type = normalizeCodexMcpType(codexEntry.type);
+        comparableRegistryEntry.type = normalizeCodexMcpType(registryEntry.type ?? inferCodexMcpTransportType(registryEntry));
+    }
+    else {
+        const inferredType = inferCodexMcpTransportType(codexEntry);
+        if (registryEntry.type !== undefined
+            && normalizeCodexMcpType(registryEntry.type) !== inferredType) {
+            return false;
+        }
+        delete comparableRegistryEntry.type;
+    }
+    return isDeepStrictEqual(comparableCodexEntry, comparableRegistryEntry);
+}
+function normalizeCodexMcpType(type) {
+    // Codex doesn't distinguish between specific HTTP-like types; it infers the
+    // transport method from 'url' vs 'command'. Map all HTTP variants to 'http'.
+    return (type === 'streamable-http' || type === 'sse') ? 'http' : type;
+}
+function inferCodexMcpTransportType(entry) {
+    if (entry.command && !entry.url)
+        return 'stdio';
+    if (entry.url && !entry.command)
+        return 'http';
+    return undefined;
 }
 export function applyRegistryToClaudeSettings(settings) {
     const nextSettings = { ...settings };
@@ -240,35 +347,298 @@ function syncClaudeMcpConfig(existingClaudeConfig, registry, managedServerNames 
     };
 }
 function escapeTomlString(value) {
-    return value
-        .replace(/\\/g, '\\\\')
-        .replace(/"/g, '\\"');
+    // TOML basic strings (double-quoted) forbid all control chars U+0000-U+001F except tab (U+0009),
+    // and also forbid U+007F (DEL).
+    // Escape order: backslash first to avoid re-escaping.
+    let result = value.replace(/\\/g, '\\\\');
+    // Escape other special characters and control codes
+    // An unpaired surrogate is not a Unicode scalar value, so TOML cannot carry it
+    // either way: it has no UTF-8 encoding, and a \uXXXX escape naming a surrogate
+    // is rejected outright by a conforming parser (Python's tomllib refuses the
+    // whole document with "Escaped character is not a Unicode scalar value"), which
+    // would make one bad value unreadable for the entire Codex config rather than
+    // just for itself.
+    //
+    // Substitute U+FFFD, which is what the UTF-8 write produced anyway -- now
+    // explicitly and with a document that still parses. A matched pair is a real
+    // astral character and is left alone.
+    result = result.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '\uFFFD');
+    result = result.replace(/["\n\r\t\b\f\0-\x07\x0b\x0e-\x1f\x7f]/g, (char) => {
+        switch (char) {
+            case '"':
+                return '\\"';
+            case '\n':
+                return '\\n';
+            case '\r':
+                return '\\r';
+            case '\t':
+                return '\\t';
+            case '\b':
+                return '\\b';
+            case '\f':
+                return '\\f';
+            default: {
+                // All other control chars: escape as \uXXXX
+                const code = char.charCodeAt(0);
+                return `\\u${code.toString(16).padStart(4, '0')}`;
+            }
+        }
+    });
+    return result;
 }
 function unescapeTomlString(value) {
-    return value
-        .replace(/\\"/g, '"')
-        .replace(/\\\\/g, '\\');
+    // Handle escape sequences in a single pass to avoid round-trip bugs:
+    // - \uXXXX and \UXXXXXXXX (Unicode escapes)
+    // - \" (quote), \\ (backslash), \n (newline), \r (carriage return), \t (tab), \b (backspace), \f (form feed)
+    // Single pass prevents issues like C:\\users\\u0041dir being incorrectly decoded.
+    return value.replace(/\\(U[0-9a-fA-F]{8}|u[0-9a-fA-F]{4}|["\\nrtbf])/g, (_, escaped) => {
+        if (escaped[0] === 'U') {
+            const codePoint = parseInt(escaped.slice(1), 16);
+            return codePoint <= 0x10ffff && !(codePoint >= 0xd800 && codePoint <= 0xdfff)
+                ? String.fromCodePoint(codePoint)
+                : `\\${escaped}`;
+        }
+        if (escaped[0] === 'u') {
+            // \uXXXX: decode unicode escape
+            return String.fromCharCode(parseInt(escaped.slice(1), 16));
+        }
+        // Single-character escapes
+        switch (escaped) {
+            case 'n':
+                return '\n';
+            case 'r':
+                return '\r';
+            case 't':
+                return '\t';
+            case 'b':
+                return '\b';
+            case 'f':
+                return '\f';
+            case '"':
+                return '"';
+            case '\\':
+                return '\\';
+            default:
+                return escaped;
+        }
+    });
 }
 function renderTomlString(value) {
     return `"${escapeTomlString(value)}"`;
 }
+function isValidTomlLiteralContent(content, allowNewlines = false) {
+    // TOML literal strings permit only tab (U+0009) among control characters.
+    // Multiline strings additionally permit line feed (U+000A).
+    for (let i = 0; i < content.length; i++) {
+        const code = content.charCodeAt(i);
+        if (code <= 0x08
+            || (code >= 0x0A && code <= 0x1F && !(allowNewlines && code === 0x0A))
+            || code === 0x7F) {
+            return false;
+        }
+    }
+    return true;
+}
+function foldTomlMultilineBasicString(value) {
+    let result = '';
+    for (let index = 0; index < value.length;) {
+        if (value[index] !== '\\') {
+            result += value[index++];
+            continue;
+        }
+        let backslashEnd = index;
+        while (value[backslashEnd] === '\\')
+            backslashEnd++;
+        let whitespaceEnd = backslashEnd;
+        while (value[whitespaceEnd] === ' ' || value[whitespaceEnd] === '\t')
+            whitespaceEnd++;
+        const backslashCount = backslashEnd - index;
+        if (backslashCount % 2 === 1 && value[whitespaceEnd] === '\n') {
+            result += '\\'.repeat(backslashCount - 1);
+            index = whitespaceEnd + 1;
+            while (value[index] === ' ' || value[index] === '\t' || value[index] === '\n')
+                index++;
+            continue;
+        }
+        result += '\\'.repeat(backslashCount) + value.slice(backslashEnd, whitespaceEnd);
+        index = whitespaceEnd;
+    }
+    return result;
+}
 function parseTomlQuotedString(value) {
-    const match = value.trim().match(/^"((?:\\.|[^"\\])*)"$/);
-    return match ? unescapeTomlString(match[1]) : undefined;
+    const trimmed = value.trim();
+    const multilineBasicMatch = trimmed.match(/^"""([\s\S]*?)"""\s*(?:#.*)?$/);
+    if (multilineBasicMatch) {
+        return unescapeTomlString(foldTomlMultilineBasicString(multilineBasicMatch[1].replace(/^\r?\n/, '')));
+    }
+    const multilineLiteralMatch = trimmed.match(/^'''([\s\S]*?)'''\s*(?:#.*)?$/);
+    if (multilineLiteralMatch) {
+        const content = multilineLiteralMatch[1].replace(/^\r?\n/, '');
+        return isValidTomlLiteralContent(content, true) ? content : undefined;
+    }
+    const basicMatch = trimmed.match(/^"((?:\\.|[^"\\])*)"\s*(?:#.*)?$/);
+    if (basicMatch) {
+        return unescapeTomlString(basicMatch[1]);
+    }
+    // TOML literal string ('...'): single-line, no escape processing.
+    // Reject raw CR/LF and multi-line; preserve every interior character verbatim.
+    if (trimmed.startsWith("'") && !trimmed.includes('\n') && !trimmed.includes('\r')) {
+        const literalMatch = trimmed.match(/^'([^']*)'\s*(?:#.*)?$/);
+        if (literalMatch && isValidTomlLiteralContent(literalMatch[1])) {
+            return literalMatch[1];
+        }
+    }
+    return undefined;
 }
 function renderTomlStringArray(values) {
     return `[${values.map(renderTomlString).join(', ')}]`;
 }
+function parseTomlStringArrayFallback(value) {
+    let i = 0;
+    // Skip leading whitespace; require opening '['.
+    while (i < value.length && (value[i] === ' ' || value[i] === '\t')) {
+        i++;
+    }
+    if (i >= value.length || value[i] !== '[') {
+        return undefined;
+    }
+    i++;
+    const result = [];
+    for (;;) {
+        // Skip horizontal whitespace between tokens.
+        while (i < value.length && (value[i] === ' ' || value[i] === '\t')) {
+            i++;
+        }
+        if (i >= value.length) {
+            return undefined; // Unterminated: EOF before ']'.
+        }
+        // Empty array.
+        if (value[i] === ']' && result.length === 0) {
+            i++;
+            // After ']', allow only horizontal whitespace through EOF.
+            while (i < value.length) {
+                if (value[i] !== ' ' && value[i] !== '\t') {
+                    return undefined;
+                }
+                i++;
+            }
+            return result;
+        }
+        // Parse a quoted string member.
+        const quote = value[i];
+        if (quote !== '"' && quote !== "'") {
+            return undefined; // Non-string member.
+        }
+        let member;
+        if (quote === "'") {
+            // Literal string: scan to next apostrophe, no escapes.
+            i++;
+            const start = i;
+            while (i < value.length && value[i] !== "'") {
+                i++;
+            }
+            if (i >= value.length) {
+                return undefined; // Unterminated literal.
+            }
+            member = value.slice(start, i);
+            if (!isValidTomlLiteralContent(member)) {
+                return undefined;
+            }
+            i++; // Consume closing apostrophe.
+        }
+        else {
+            // Basic string: backslash-aware scan to closing quote, then JSON.parse the full token.
+            i++; // Skip opening quote.
+            const tokenStart = i - 1;
+            while (i < value.length) {
+                if (value[i] === '\\') {
+                    i += 2; // Skip escaped character.
+                }
+                else if (value[i] === '"') {
+                    break;
+                }
+                else {
+                    i++;
+                }
+            }
+            if (i >= value.length || value[i] !== '"') {
+                return undefined; // Unterminated basic string.
+            }
+            i++; // Consume closing quote.
+            const token = value.slice(tokenStart, i);
+            try {
+                const decoded = JSON.parse(token);
+                if (typeof decoded !== 'string') {
+                    return undefined;
+                }
+                member = decoded;
+            }
+            catch {
+                return undefined;
+            }
+        }
+        result.push(member);
+        // After member: skip whitespace, require ',' or ']'.
+        while (i < value.length && (value[i] === ' ' || value[i] === '\t')) {
+            i++;
+        }
+        if (i >= value.length) {
+            return undefined; // Unterminated: EOF after member.
+        }
+        if (value[i] === ']') {
+            i++;
+            // After ']', allow only horizontal whitespace through EOF.
+            while (i < value.length) {
+                if (value[i] !== ' ' && value[i] !== '\t') {
+                    return undefined;
+                }
+                i++;
+            }
+            return result;
+        }
+        if (value[i] !== ',') {
+            return undefined; // Missing separator.
+        }
+        i++; // Consume comma.
+        // After comma, allow a closing ']' (TOML v1.0 trailing comma) or another quoted member.
+        while (i < value.length && (value[i] === ' ' || value[i] === '\t')) {
+            i++;
+        }
+        if (i >= value.length) {
+            return undefined; // Unterminated: EOF after comma.
+        }
+        if (value[i] === ']') {
+            i++;
+            while (i < value.length) {
+                if (value[i] !== ' ' && value[i] !== '\t') {
+                    return undefined;
+                }
+                i++;
+            }
+            return result;
+        }
+        if (value[i] !== '"' && value[i] !== "'") {
+            return undefined; // Missing member after comma.
+        }
+    }
+}
 function parseTomlStringArray(value) {
+    const trimmed = value.trim();
+    // JSON-first path: all-basic arrays use existing JSON.parse semantics.
     try {
-        const parsed = JSON.parse(value.trim());
+        const parsed = JSON.parse(trimmed);
         return Array.isArray(parsed) && parsed.every(item => typeof item === 'string')
             ? parsed
             : undefined;
     }
     catch {
+        // Fall through to the literal/mixed-array fallback.
+    }
+    // Reject raw CR/LF before scanning (single-line arrays only).
+    if (value.includes('\n') || value.includes('\r')) {
         return undefined;
     }
+    return parseTomlStringArrayFallback(value);
 }
 function renderTomlBareKey(key) {
     return /^[A-Za-z0-9_-]+$/.test(key) ? key : renderTomlString(key);
@@ -280,6 +650,110 @@ function parseTomlKey(value) {
     }
     const parsed = parseTomlQuotedString(trimmed);
     return parsed && parsed.trim().length > 0 ? parsed : undefined;
+}
+function parseTomlDottedKey(value) {
+    const keys = [];
+    let index = 0;
+    const skipWhitespace = () => {
+        while (value[index] === ' ' || value[index] === '\t') {
+            index++;
+        }
+    };
+    skipWhitespace();
+    while (index < value.length) {
+        const start = index;
+        const quote = value[index];
+        if (quote === '"') {
+            index++;
+            let closed = false;
+            while (index < value.length) {
+                if (value[index] === '\\') {
+                    index += 2;
+                }
+                else if (value[index++] === '"') {
+                    closed = true;
+                    break;
+                }
+            }
+            if (!closed) {
+                return undefined;
+            }
+        }
+        else if (quote === "'") {
+            index++;
+            while (index < value.length && value[index] !== "'") {
+                index++;
+            }
+            if (index >= value.length) {
+                return undefined;
+            }
+            index++;
+        }
+        else {
+            while (index < value.length && value[index] !== '.' && value[index] !== ' ' && value[index] !== '\t') {
+                index++;
+            }
+        }
+        const key = parseTomlKey(value.slice(start, index));
+        if (!key) {
+            return undefined;
+        }
+        keys.push(key);
+        skipWhitespace();
+        if (index === value.length) {
+            return keys;
+        }
+        if (value[index] !== '.') {
+            return undefined;
+        }
+        index++;
+        skipWhitespace();
+        if (index === value.length) {
+            return undefined;
+        }
+    }
+    return undefined;
+}
+function parseTomlTableHeader(line) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('[') || trimmed.startsWith('[[')) {
+        return undefined;
+    }
+    let quote;
+    let escaped = false;
+    let closingBracket = -1;
+    for (let index = 1; index < trimmed.length; index++) {
+        const character = trimmed[index];
+        if (quote === '"') {
+            if (escaped) {
+                escaped = false;
+            }
+            else if (character === '\\') {
+                escaped = true;
+            }
+            else if (character === '"') {
+                quote = undefined;
+            }
+            continue;
+        }
+        if (quote === "'") {
+            if (character === "'") {
+                quote = undefined;
+            }
+            continue;
+        }
+        if (character === '"' || character === "'") {
+            quote = character;
+        }
+        else if (character === ']') {
+            closingBracket = index;
+            break;
+        }
+    }
+    if (closingBracket < 0 || (trimmed.slice(closingBracket + 1).trim() && !trimmed.slice(closingBracket + 1).trimStart().startsWith('#'))) {
+        return undefined;
+    }
+    return parseTomlDottedKey(trimmed.slice(1, closingBracket));
 }
 function renderTomlStringMapInline(values) {
     const entries = Object.entries(values)
@@ -318,9 +792,9 @@ function renderCodexServerBlock(name, entry) {
     if (entry.url) {
         lines.push(`url = ${renderTomlString(entry.url)}`);
     }
-    if (entry.type) {
-        lines.push(`type = ${renderTomlString(entry.type)}`);
-    }
+    // Note: Codex does not recognize the 'type' key and warns about it (issue #4899),
+    // so we don't write it to the Codex TOML config. The type field is preserved
+    // in Claude's JSON config (.claude.json).
     if (entry.env && Object.keys(entry.env).length > 0) {
         lines.push(`env = ${renderTomlEnvTable(entry.env)}`);
     }
@@ -346,10 +820,10 @@ function parseCodexMcpServerNames(content) {
         if (!line || line.startsWith('#')) {
             continue;
         }
-        const sectionMatch = line.match(/^\[mcp_servers\.([^\]]+)\]$/);
-        if (sectionMatch) {
-            const name = sectionMatch[1].trim();
-            if (name && CODEX_MCP_SERVER_NAME_PATTERN.test(name)) {
+        const tableKeys = parseTomlTableHeader(line);
+        if (tableKeys?.[0] === 'mcp_servers' && tableKeys.length >= 2) {
+            const name = tableKeys[1];
+            if (CODEX_MCP_SERVER_NAME_PATTERN.test(name)) {
                 names.add(name);
             }
         }
@@ -377,8 +851,28 @@ export function syncCodexConfigToml(existingContent, registry) {
         changed: nextContent !== existingContent,
     };
 }
+function hasClosingTomlMultilineString(value, delimiter) {
+    let escaped = false;
+    for (let index = delimiter.length; index <= value.length - delimiter.length; index++) {
+        if (delimiter === '"""') {
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (value[index] === '\\') {
+                escaped = true;
+                continue;
+            }
+        }
+        if (value.startsWith(delimiter, index)) {
+            return true;
+        }
+    }
+    return false;
+}
 function parseCodexMcpRegistryEntries(content) {
     const entries = {};
+    const typeFieldsPresent = new Set();
     const lines = content.split(/\r?\n/);
     let currentName = null;
     let currentEntry = {};
@@ -394,28 +888,36 @@ function parseCodexMcpRegistryEntries(content) {
         currentEntry = {};
         currentSection = null;
     };
-    for (const rawLine of lines) {
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+        const rawLine = lines[lineIndex];
         const line = rawLine.trim();
         if (!line || line.startsWith('#')) {
             continue;
         }
-        const headersSectionMatch = line.match(/^\[mcp_servers\.([^\]]+)\.headers\]$/);
-        if (headersSectionMatch) {
-            const name = headersSectionMatch[1].trim();
-            if (!currentName || currentName !== name) {
+        const tableKeys = parseTomlTableHeader(line);
+        if (tableKeys) {
+            const name = tableKeys[0] === 'mcp_servers' ? tableKeys[1] : undefined;
+            if (name && CODEX_MCP_SERVER_NAME_PATTERN.test(name) && tableKeys.length === 3 && tableKeys[2] === 'headers') {
+                if (!currentName || currentName !== name) {
+                    flushCurrent();
+                    currentName = name;
+                    currentEntry = {};
+                }
+                currentSection = 'headers';
+            }
+            else if (name && CODEX_MCP_SERVER_NAME_PATTERN.test(name) && tableKeys.length === 2) {
                 flushCurrent();
                 currentName = name;
                 currentEntry = {};
+                currentSection = 'server';
             }
-            currentSection = 'headers';
+            else {
+                flushCurrent();
+            }
             continue;
         }
-        const sectionMatch = line.match(/^\[mcp_servers\.([^\]]+)\]$/);
-        if (sectionMatch) {
+        if (line.startsWith('[[')) {
             flushCurrent();
-            currentName = sectionMatch[1].trim();
-            currentEntry = {};
-            currentSection = 'server';
             continue;
         }
         if (!currentName || !currentSection) {
@@ -425,11 +927,21 @@ function parseCodexMcpRegistryEntries(content) {
         if (!rawKey || rawValueParts.length === 0) {
             continue;
         }
-        const key = currentSection === 'headers' ? parseTomlKey(rawKey) : rawKey.trim();
+        const key = parseTomlKey(rawKey);
         if (!key) {
             continue;
         }
-        const value = rawValueParts.join('=').trim();
+        let value = rawValueParts.join('=').trim();
+        const multilineDelimiter = value.startsWith('"""')
+            ? '"""'
+            : value.startsWith("'''")
+                ? "'''"
+                : undefined;
+        if (multilineDelimiter && !hasClosingTomlMultilineString(value, multilineDelimiter)) {
+            while (lineIndex + 1 < lines.length && !hasClosingTomlMultilineString(value, multilineDelimiter)) {
+                value += `\n${lines[++lineIndex]}`;
+            }
+        }
         if (currentSection === 'headers') {
             const parsed = parseTomlQuotedString(value);
             if (parsed !== undefined) {
@@ -452,6 +964,7 @@ function parseCodexMcpRegistryEntries(content) {
                 currentEntry.url = parsed;
         }
         else if (key === 'type') {
+            typeFieldsPresent.add(currentName);
             const parsed = parseTomlQuotedString(value);
             if (parsed)
                 currentEntry.type = parsed;
@@ -473,16 +986,21 @@ function parseCodexMcpRegistryEntries(content) {
         }
     }
     flushCurrent();
-    return Object.fromEntries(Object.entries(entries).sort(([left], [right]) => left.localeCompare(right)));
+    return {
+        entries: Object.fromEntries(Object.entries(entries).sort(([left], [right]) => left.localeCompare(right))),
+        typeFieldsPresent,
+    };
 }
 export function syncUnifiedMcpRegistryTargets(settings) {
     const registryPath = getUnifiedMcpRegistryPath();
     const claudeConfigPath = getClaudeMcpConfigPath();
     const codexConfigPath = getCodexConfigPath();
-    const managedServerNames = readManagedServerNames();
-    const legacyClaudeRegistry = extractClaudeMcpRegistry(settings);
     const currentClaudeConfig = readJsonObject(claudeConfigPath);
-    const claudeConfigForBootstrap = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig)).length > 0
+    const currentClaudeServerNames = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig));
+    const managedServerState = readManagedServerState(claudeConfigPath, currentClaudeServerNames);
+    const managedServerNames = getManagedServerNamesForClaudeConfig(managedServerState, claudeConfigPath);
+    const legacyClaudeRegistry = extractClaudeMcpRegistry(settings);
+    const claudeConfigForBootstrap = currentClaudeServerNames.length > 0
         ? currentClaudeConfig
         : settings;
     const registryState = loadOrBootstrapRegistry(claudeConfigForBootstrap);
@@ -502,8 +1020,11 @@ export function syncUnifiedMcpRegistryTargets(settings) {
         writeFileSync(codexConfigPath, nextCodexConfig.content);
         codexChanged = true;
     }
-    if (registryState.registryExists || Object.keys(legacyClaudeRegistry).length > 0 || managedServerNames.length > 0) {
-        writeManagedServerNames(serverNames);
+    if (registryState.registryExists
+        || Object.keys(legacyClaudeRegistry).length > 0
+        || managedServerState.serverNames.length > 0
+        || managedServerNames.length > 0) {
+        writeManagedServerState(managedServerState, claudeConfigPath, serverNames);
     }
     return {
         settings: cleanedSettings.settings,
@@ -554,9 +1075,10 @@ export function inspectUnifiedMcpRegistrySync() {
     const serverNames = Object.keys(registry);
     const claudeSettings = readJsonObject(claudeConfigPath);
     const claudeEntries = extractClaudeMcpRegistry(claudeSettings);
-    const codexEntries = existsSync(codexConfigPath)
+    const codexRegistry = existsSync(codexConfigPath)
         ? parseCodexMcpRegistryEntries(readFileSync(codexConfigPath, 'utf-8'))
-        : {};
+        : { entries: {}, typeFieldsPresent: new Set() };
+    const codexEntries = codexRegistry.entries;
     const claudeMissing = [];
     const claudeMismatched = [];
     const codexMissing = [];
@@ -571,7 +1093,7 @@ export function inspectUnifiedMcpRegistrySync() {
         if (!codexEntries[name]) {
             codexMissing.push(name);
         }
-        else if (!entriesEqual(codexEntries[name], entry)) {
+        else if (!codexEntriesEqual(codexEntries[name], entry, codexRegistry.typeFieldsPresent.has(name))) {
             codexMismatched.push(name);
         }
     }
